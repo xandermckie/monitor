@@ -1,3 +1,8 @@
+//! Reads the machine's state from `/proc` and turns it into percentages.
+//!
+//! The parsers take text and return `Option`, so they can be tested without a
+//! real machine and a surprising line becomes `None` instead of a crash.
+
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -26,6 +31,7 @@ pub struct CpuTicks {
     pub idle: u64,
 }
 
+/// Machine wide CPU counters plus the number of cores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuStat {
     pub ticks: CpuTicks,
@@ -36,10 +42,15 @@ pub struct CpuStat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcStat {
     pub pid: i32,
+    /// Parent process id.
+    pub ppid: i32,
     pub comm: String,
     pub utime: u64,
     pub stime: u64,
     pub nice: i64,
+    /// Start time in ticks since boot. Pids get recycled, but a pid together
+    /// with its start time names exactly one process.
+    pub start: u64,
     pub rss_pages: u64,
 }
 
@@ -49,6 +60,7 @@ impl ProcStat {
     }
 }
 
+/// Everything read in one pass, still in raw kernel units.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MachineSample {
     pub load: LoadAvg,
@@ -64,15 +76,19 @@ pub struct Baseline {
     pub ticks: HashMap<i32, u64>,
 }
 
+/// One process as shown on screen. `cpu_percent` needs two samples, so it is
+/// `None` for a process seen for the first time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcView {
     pub pid: i32,
     pub comm: String,
     pub nice: i64,
+    pub start: u64,
     pub cpu_percent: Option<f64>,
     pub mem_percent: f64,
 }
 
+/// One full screen of numbers, ready to draw.
 #[derive(Debug, Clone, PartialEq)]
 pub struct View {
     pub load: LoadAvg,
@@ -82,6 +98,7 @@ pub struct View {
     pub procs: Vec<ProcView>,
 }
 
+/// Zeros, shown for the instant before the first sample.
 impl Default for View {
     fn default() -> Self {
         Self {
@@ -98,6 +115,7 @@ impl Default for View {
     }
 }
 
+/// The first three numbers of `/proc/loadavg`.
 pub fn parse_loadavg(text: &str) -> Option<LoadAvg> {
     let mut parts = text.split_whitespace();
     let one = parts.next()?.parse().ok()?;
@@ -106,6 +124,8 @@ pub fn parse_loadavg(text: &str) -> Option<LoadAvg> {
     Some(LoadAvg { one, five, fifteen })
 }
 
+/// Pick four figures out of `/proc/meminfo`. Machines without swap may leave
+/// the swap lines out, so those default to zero.
 pub fn parse_meminfo(text: &str) -> Option<MemInfo> {
     let mut total = None;
     let mut available = None;
@@ -184,23 +204,32 @@ pub fn parse_pid_stat(text: &str) -> Option<ProcStat> {
     let pid = text[..open].trim().parse().ok()?;
     let comm = text[open + 1..close].to_string();
     let rest: Vec<&str> = text[close + 1..].split_whitespace().collect();
-    // utime, stime, nice, and rss sit at these indexes after `comm`.
+    // ppid, utime, stime, nice, start, and rss sit at these indexes after `comm`.
     if rest.len() < 22 {
         return None;
     }
     Some(ProcStat {
         pid,
+        ppid: rest[1].parse().ok()?,
         comm,
         utime: rest[11].parse().ok()?,
         stime: rest[12].parse().ok()?,
         nice: rest[16].parse().ok()?,
+        start: rest[19].parse().ok()?,
         rss_pages: rest[21].parse().ok()?,
     })
 }
 
 /// A pid can exit between `readdir` and the `stat` read. That is not a failed sample.
-pub fn pid_stat_from_read(result: io::Result<String>) -> Option<ProcStat> {
-    parse_pid_stat(&result.ok()?)
+/// Process names may hold any bytes, so bad UTF-8 is replaced. Rejecting it
+/// would let a process hide from the list by picking an odd name.
+pub fn pid_stat_from_read(result: io::Result<Vec<u8>>) -> Option<ProcStat> {
+    parse_pid_stat(&String::from_utf8_lossy(&result.ok()?))
+}
+
+/// Read one process right now. `None` when it is gone.
+pub fn read_pid(pid: i32) -> Option<ProcStat> {
+    pid_stat_from_read(fs::read(format!("/proc/{pid}/stat")))
 }
 
 /// Percent of one core: a process that pegs a single core reads as about 100.
@@ -230,6 +259,7 @@ pub fn busy_percent(prev: CpuTicks, curr: CpuTicks) -> Option<f64> {
     Some(busy.clamp(0.0, 100.0))
 }
 
+/// Memory in use. Cache the kernel can hand back counts as free.
 pub fn used_mem_percent(mem: MemInfo) -> f64 {
     if mem.total_kib == 0 {
         return 0.0;
@@ -238,6 +268,7 @@ pub fn used_mem_percent(mem: MemInfo) -> f64 {
     used as f64 / mem.total_kib as f64 * 100.0
 }
 
+/// Swap in use, or `None` when the machine has no swap.
 pub fn used_swap_percent(mem: MemInfo) -> Option<f64> {
     if mem.swap_total_kib == 0 {
         return None;
@@ -246,6 +277,8 @@ pub fn used_swap_percent(mem: MemInfo) -> Option<f64> {
     Some(used as f64 / mem.swap_total_kib as f64 * 100.0)
 }
 
+/// Compare two samples and produce percentages. The counters only ever count
+/// up, like an odometer, so speed is the difference between two readings.
 pub fn to_view(current: &MachineSample, previous: Option<&Baseline>, page_size: u64) -> View {
     let total_bytes = current.mem.total_kib.saturating_mul(1024);
     let procs = current
@@ -267,6 +300,7 @@ pub fn to_view(current: &MachineSample, previous: Option<&Baseline>, page_size: 
                 pid: proc.pid,
                 comm: proc.comm.clone(),
                 nice: proc.nice,
+                start: proc.start,
                 cpu_percent,
                 mem_percent: percent(rss_bytes, total_bytes),
             }
@@ -281,6 +315,7 @@ pub fn to_view(current: &MachineSample, previous: Option<&Baseline>, page_size: 
     }
 }
 
+/// Keep only the counters the next `to_view` will need.
 pub fn baseline(sample: &MachineSample) -> Baseline {
     let mut ticks = HashMap::with_capacity(sample.procs.len());
     for proc in &sample.procs {
@@ -292,6 +327,8 @@ pub fn baseline(sample: &MachineSample) -> Baseline {
     }
 }
 
+/// Read the whole machine once. The three machine files must be readable, but
+/// any single process may vanish part way through without failing the sample.
 pub fn read_machine() -> io::Result<MachineSample> {
     let load = parse_loadavg(&fs::read_to_string("/proc/loadavg")?)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "loadavg"))?;
@@ -314,11 +351,8 @@ pub fn read_machine() -> io::Result<MachineSample> {
         if pid <= 0 {
             continue;
         }
-        let path = entry.path().join("stat");
-        if let Some(stat) = pid_stat_from_read(fs::read_to_string(path)) {
-            if stat.pid > 0 {
-                procs.push(stat);
-            }
+        if let Some(stat) = read_pid(pid) {
+            procs.push(stat);
         }
     }
     Ok(MachineSample {
@@ -329,12 +363,14 @@ pub fn read_machine() -> io::Result<MachineSample> {
     })
 }
 
+/// Bytes per memory page, needed because the kernel reports memory in pages.
 pub fn page_size() -> u64 {
     // SAFETY: sysconf reads a libc constant. A negative return means it failed.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if page > 0 { page as u64 } else { 4096 }
 }
 
+/// Percentage that treats an empty whole as zero instead of dividing by it.
 fn percent(part: u64, whole: u64) -> f64 {
     if whole == 0 {
         0.0
@@ -443,7 +479,11 @@ cpu1 50 0 50 350 50 0 0 0 25 5
     fn vanished_pid_is_skipped() {
         let missing = io::Error::new(io::ErrorKind::NotFound, "gone");
         assert!(pid_stat_from_read(Err(missing)).is_none());
-        assert!(pid_stat_from_read(Ok("not a stat".to_string())).is_none());
+        assert!(pid_stat_from_read(Ok(b"not a stat".to_vec())).is_none());
+        // A name with broken UTF-8 still shows up.
+        let line = b"9 (a\xffb) S 1 0 0 0 0 0 0 0 0 0 1 2 0 0 20 0 1 0 77 0 3".to_vec();
+        let stat = pid_stat_from_read(Ok(line)).unwrap();
+        assert_eq!((stat.pid, stat.ppid, stat.start), (9, 1, 77));
     }
 
     #[test]
@@ -469,10 +509,12 @@ cpu1 50 0 50 350 50 0 0 0 25 5
             },
             procs: vec![ProcStat {
                 pid: 7,
+                ppid: 1,
                 comm: "init".to_string(),
                 utime: 1,
                 stime: 1,
                 nice: 0,
+                start: 5,
                 rss_pages: 1,
             }],
         };

@@ -1,0 +1,15 @@
+# Puts saved blocks back in force at boot. Firewall rules live in memory, so
+# without this a blocked port opens again after a restart.
+[Unit]
+Description=Restore blocks made with monitor
+# Run after the main firewall loads, in case its config clears every table.
+After=local-fs.target nftables.service
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/monitor --apply
+
+[Install]
+WantedBy=multi-user.target

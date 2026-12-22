@@ -1,0 +1,13 @@
+# Runs after pacman installs or upgrades programs. A new copy of a blocked
+# program arrives with its execute permission set, so the block is reapplied.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/*
+Target = opt/*
+
+[Action]
+Description = Reapplying monitor blocks...
+When = PostTransaction
+Exec = /usr/local/bin/monitor --apply
