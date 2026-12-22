@@ -2,6 +2,10 @@
 
 A light terminal monitor for Linux: processes, open ports, and lasting blocks. It reads `/proc` and `/sys` once a second. Nothing on the system changes until you press `y`.
 
+![Blocking a program and a port in monitor, then failing to reopen the program](docs/demo.gif)
+
+The demo blocks a program, closes it, blocks a port, then quits and tries to start the program again. The kernel refuses, because blocks hold while the monitor is closed.
+
 ```
 cargo run --release
 ```
